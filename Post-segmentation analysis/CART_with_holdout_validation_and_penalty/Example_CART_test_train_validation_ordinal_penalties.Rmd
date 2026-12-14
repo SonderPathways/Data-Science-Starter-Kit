@@ -1,0 +1,572 @@
+---
+  title: "MindSet TT Methods Comparison"
+author: "Jess Long"
+date: "2026-09-16"
+output:
+  html_document:
+  df_print: paged
+toc: yes
+toc_depth: '6'
+word_document:
+  toc: yes
+toc_depth: '6'
+pdf_document:
+  toc: yes
+toc_depth: '6'
+---
+  
+  <style type="text/css">
+  
+  h1.title {
+    font-size: 21px;
+    color: Blue;
+    text-align: center;
+  }
+h4.author { /* Header 4 - and the author and data headers use this too  */
+    font-size: 18px;
+  font-family: "Source Sans Pro Semibold", Times, serif;
+  color: Blue;
+  text-align: center;
+}
+h4.date { /* Header 4 - and the author and data headers use this too  */
+    font-size: 18px;
+  font-family: "Source Sans Pro Semibold", Times, serif;
+  color: Blue;
+  text-align: center;
+}
+
+</style>
+  
+  </br>
+  
+  
+  ***
+  ---
+  
+  ##############################################
+0. Setting up the script and data preparation
+##############################################
+Set up filepath, notation and packages
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+options(scipen = 100, digits = 4)
+rm(list=ls())
+```
+
+Load packages
+```{r,echo=FALSE}
+pacman::p_load("dplyr","rpart", "rpart.plot", "caret", "randomForest", "data.table", "ggplot2", "gplots", "tidyverse", "readxl","corrplot", "ggplot2", "ranger", "haven", "readstata13","purrr","furrr")
+```
+
+Read in mapped segmentation and Mindset datasets
+```{r}
+# Segmentation data
+cat("\nNN segmentation observations and variables:\n")
+NN <- readRDS("../data/NN_mapped.rds") 
+dim(NN) #[1] 14979   482
+table(NN$strata)
+
+# Split urban and rural 
+urban <- NN %>% filter(strata == "urban")
+rural <- NN %>% filter(strata == "rural")
+#dim(urban) # 4370  482
+#dim(rural) # 10609 482
+
+cat("\nObservations by segment:\n")
+table(NN$segment_rank)
+
+```
+
+
+## 1. Train new trees
+```{r}
+cat("\nNN and Mindset variables were mapped to try and apply NNDHS2024 TT to Mindset data, but few variables overlapped. So we recreated a TT based on overlapping variables between the two datasets\n")
+```
+
+```{r}
+# urban	LCA4_class
+# rural	LCA5_class
+
+# Use segment_rank insead of LCAk_class
+urban$segment_rank <- as.factor(urban$segment_rank)
+urban.kano$segment_rank <- as.factor(urban.kano$segment_rank)
+rural$segment_rank <- as.factor(rural$segment_rank)
+rural.kano$segment_rank <- as.factor(rural.kano$segment_rank)
+```
+
+### 1.1. CART models - with Test and Train approach
+#### 1.1.1. Define Functions
+```{r}
+# ---- Segment ranks --------------------------------------------------------
+# Vulnerability rank = integer right after the letter(s): "R3.2-NN" -> 3
+rank_of <- function(lv) as.integer(sub("^[A-Za-z]+([0-9]+).*$", "\\1", lv))
+
+# Order factor levels by the full number after the letter(s), so
+# R2 < R3.1 < R3.2 < R4.1 < R4.2 whatever the alphabet says
+order_segments <- function(x) {
+  lv  <- unique(as.character(x))
+  key <- as.numeric(sub("^[A-Za-z]+([0-9.]+).*$", "\\1", lv))
+  if (anyNA(key)) stop("Could not read a rank from: ",
+                       paste(lv[is.na(key)], collapse = ", "))
+  factor(as.character(x), levels = lv[order(key)])
+}
+
+# ---- Loss matrix: class weights x ordinal penalty -------------------------
+# rows = TRUE class, cols = PREDICTED class, both in levels() order.
+# Ordinal pattern: (rank distance)^power; same-rank sub-segments cost 'within'.
+# normalize = TRUE: each row of the pattern sums to 1, so row totals = w exactly
+#   -> weights alone set class balance, the pattern only sets near vs far misses.
+# normalize = FALSE: raw distances x w (end segments get extra implicit weight).
+make_loss <- function(w, lv, power = 1, within = 0.5, normalize = TRUE) {
+  stopifnot(length(w) == length(lv), all(w > 0), within > 0, within <= 1)
+  r <- rank_of(lv)
+  D <- abs(outer(r, r, "-"))^power
+  D[D == 0] <- within
+  diag(D) <- 0
+  if (normalize) D <- D / rowSums(D)
+  L <- w * D                        # scales row i by w[i]
+  dimnames(L) <- list(true = lv, pred = lv)
+  L
+}
+
+# ---- Metrics --------------------------------------------------------------
+# Per-class sensitivity/specificity + summary metrics + rank-based metrics
+class_metrics <- function(pred, truth, prefix = "") {
+  lvl  <- levels(truth)
+  pred <- factor(pred, levels = lvl)
+  cm   <- confusionMatrix(pred, truth)
+  s    <- cm$byClass[, "Sensitivity"]
+  sp   <- cm$byClass[, "Specificity"]
+  
+  r <- rank_of(lvl)
+  d <- abs(r[as.integer(pred)] - r[as.integer(truth)])   # error in RANKS
+  
+  out <- c(setNames(s,  paste0("sens_", lvl)),
+           setNames(sp, paste0("spec_", lvl)),
+           min_sens     = min(s),
+           mean_bal_acc = mean(cm$byClass[, "Balanced Accuracy"]),
+           accuracy     = unname(cm$overall["Accuracy"]),
+           rank_acc     = mean(d == 0),   # right rank (sub-segment ignored)
+           off_2plus    = mean(d >= 2),   # 2+ ranks away
+           rank_mae     = mean(d))        # mean ranks away
+  as_tibble(as.list(round(out, 3))) %>% rename_with(~ paste0(prefix, .x))
+}
+
+# ---- Train/test split by PSU ----------------------------------------------
+split_data <- function(data, outcome, psu = "v021", p = 0.8, seed = 2026) {
+  data <- data %>% mutate(across(where(is.character), factor))
+  data[[outcome]] <- order_segments(data[[outcome]])   # rank order, not alphabetical
+  set.seed(seed)
+  
+  # one row per PSU, labelled with its most common outcome class
+  psu_tab <- data %>%
+    count(.psu = .data[[psu]], .y = .data[[outcome]]) %>%
+    group_by(.psu) %>%
+    slice_max(n, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    mutate(.y = droplevels(factor(.y)))
+  
+  # split the PSUs, stratified by that class
+  train_psus <- psu_tab$.psu[createDataPartition(psu_tab$.y, p = p, list = FALSE)]
+  in_train   <- data[[psu]] %in% train_psus
+  
+  out <- list(train = data[in_train, ], test = data[!in_train, ])
+  stopifnot(length(intersect(out$train[[psu]], out$test[[psu]])) == 0)
+  out
+}
+
+# ---- Tuning ---------------------------------------------------------------
+# One weight setting (penalty fixed): grow on TRAIN, score every cp on TRAIN
+tune_one <- function(w, fml, train, power = 1, within = 0.5, normalize = TRUE) {
+  y <- train[[all.vars(fml)[1]]]
+  set.seed(2026)
+  fit <- rpart(fml, data = train, method = "class",
+               parms   = list(loss = make_loss(w, levels(y), power, within, normalize)),
+               control = rpart.control(cp = 0.001, xval = 5))
+  cps <- fit$cptable[, "CP"]
+  
+  map_dfr(seq_along(cps), function(j) {
+    pruned <- prune(fit, cp = cps[j])
+    bind_cols(
+      tibble(weights   = paste(w, collapse = "/"),
+             within    = within,
+             power     = power,
+             normalize = normalize,
+             cp        = cps[j],
+             n_leaves  = fit$cptable[j, "nsplit"] + 1,
+             xerror    = round(fit$cptable[j, "xerror"], 3)),
+      class_metrics(predict(pruned, newdata = train, type = "class"), y)
+    )
+  })
+}
+
+# Run the whole weight grid in parallel (one fixed penalty per call)
+run_grid <- function(weight_grid, fml, train, power = 1, within = 0.5, normalize = TRUE) {
+  plan(multisession, workers = max(1, parallel::detectCores() - 1))
+  on.exit(plan(sequential))
+  future_map_dfr(
+    seq_len(nrow(weight_grid)),
+    function(i) tune_one(unlist(weight_grid[i, ]), fml, train, power, within, normalize),
+    .options  = furrr_options(seed = TRUE,
+                              packages = c("rpart", "caret", "dplyr", "purrr", "tibble")),
+    .progress = TRUE
+  )
+}
+
+# Refit the chosen setting on TRAIN and prune (all settings read from 'pick')
+fit_final <- function(pick, fml, train) {
+  y <- train[[all.vars(fml)[1]]]
+  w <- as.numeric(strsplit(pick$weights, "/")[[1]])
+  set.seed(2026)
+  fit <- rpart(fml, data = train, method = "class",
+               parms   = list(loss = make_loss(w, levels(y), pick$power,
+                                               pick$within, pick$normalize)),
+               control = rpart.control(cp = 0.001, xval = 5))
+  prune(fit, cp = pick$cp)
+}
+
+# Side-by-side train vs test performance for the final tree
+compare_train_test <- function(tree, fml, train, test) {
+  y_name <- all.vars(fml)[1]
+  bind_rows(
+    class_metrics(predict(tree, newdata = train, type = "class"), train[[y_name]]) %>%
+      mutate(set = "train", n = nrow(train)),
+    class_metrics(predict(tree, newdata = test,  type = "class"), test[[y_name]]) %>%
+      mutate(set = "test",  n = nrow(test))
+  ) %>% relocate(set, n)
+}
+```
+
+
+#### 1.1.2 National Urban
+```{r}
+# --- predictors
+fml_urban <- segment_rank ~ hh.toilet.flush + med.dist + tv.yn + muslim + roof + has.mobile +
+  hh.noimp.housing + ed.sec.higher + hh.noimp.wall + marr.cohab +
+  hh.clean.fuel + med.cost + med.permis + med.alone +
+  religion + rad.yn + floor + any.hh.dis + hh.rooms.cat +
+  hh.land + hh.animal + working.yn
+
+# ---- ~ 80/20 stratified split not exact since split by PSU ----
+urban_split <- split_data(urban, "segment_rank", p = 0.8)
+urban_train <- urban_split$train
+urban_test  <- urban_split$test
+table(train = urban_train$segment_rank)
+table(test  = urban_test$segment_rank)
+
+# ---- Check level order + ranks (must be in vulnerability order) ----
+lv_urban <- levels(urban_train$segment_rank)          # NOT urban$segment_rank
+tibble(level = lv_urban, rank = rank_of(lv_urban))
+
+# ---- Fixed ordinal penalty (a stated assumption, not tuned) ----
+pen_power  <- 1      # cost grows linearly with rank distance
+pen_within <- 0.5    # U3.1 <-> U3.2 costs half a one-rank miss
+make_loss(rep(1, length(lv_urban)), lv_urban, power = pen_power, within = pen_within)  # eyeball it; rows sum to 1
+
+# ---- Grid of class weights (one weight per level, in level order) ----
+weight_grid_urban <- expand_grid(
+  w1 = seq(0.25, 3, by = 0.25),   # U1
+  w2 = seq(0.25, 3, by = 0.25),   # U2
+  w3 = 1,                         # U3.1 (reference)
+  w4 = seq(0.25, 3, by = 0.25)    # U3.2
+)
+stopifnot(ncol(weight_grid_urban) == length(lv_urban))
+nrow(weight_grid_urban)
+
+# ---- Search on the TRAINING set only ----
+results_urban <- run_grid(weight_grid_urban, fml_urban, urban_train,
+                          power = pen_power, within = pen_within)
+
+# Baseline for reference: equal weights (no class weighting, ordinal pattern only)
+results_urban %>%
+  filter(weights == paste(rep(1, length(lv_urban)), collapse = "/")) %>%
+  slice_max(min_sens, n = 1, with_ties = FALSE) %>%
+  select(weights, n_leaves, min_sens, mean_bal_acc, rank_acc, off_2plus, rank_mae) %>%
+  print(width = Inf)
+
+best_urban <- results_urban %>%
+  filter(min_sens >= 0.8) %>%
+  arrange(desc(rank_acc))
+best_urban %>% print(n = 10, width = Inf)
+
+# ---- Refit the chosen model on TRAIN ----
+pick_urban <- best_urban[1, ]   # choose the row after reviewing the table
+stopifnot(nrow(pick_urban) == 1, !is.na(pick_urban$cp))   # fails if no row passed the filter
+pick_urban %>% select(weights, within, power, normalize, cp, n_leaves) %>% print()
+tree_urban_final <- fit_final(pick_urban, fml_urban, urban_train)
+
+# ---- Performance: training vs held-out test ----
+df_compare <- compare_train_test(tree_urban_final, fml_urban, urban_train, urban_test) %>%
+  print(width = Inf)
+
+# Full confusion matrices
+confusionMatrix(predict(tree_urban_final, newdata = urban_train, type = "class"),
+                urban_train$segment_rank)
+confusionMatrix(predict(tree_urban_final, newdata = urban_test,  type = "class"),
+                urban_test$segment_rank)
+
+prp(tree_urban_final, type = 5, varlen = 0, cex = .5)
+
+saveRDS(tree_urban_final, "national_urban_tree_train_test_weighted_ordinal_norm.rds")
+write.csv(df_compare, "national_urban_tree_train_test_weighted_ordinal_norm_performance.csv", row.names = FALSE)
+
+
+# sensivity analysis to merge ranked segments
+merge_u3 <- function(x) {
+  x <- as.character(x)
+  x[x %in% c("U3.1-NN", "U3.2-NN")] <- "U3.ALL-NN"
+  factor(x, levels = c("U1-NN", "U2-NN", "U3.ALL-NN"))
+}
+
+pred <- predict(tree_urban_final, newdata = urban_test, type = "class")
+confusionMatrix(merge_u3(pred), merge_u3(urban_test$segment_rank))
+
+```
+
+#### 1.1.3 National Rural
+
+```{r}
+
+fml_rural <- segment_rank ~ hh.toilet.flush + med.dist + tv.yn + muslim + roof + has.mobile +
+  hh.noimp.housing + ed.level + hh.noimp.wall + marr.cohab + hh.clean.fuel + med.cost + med.permis +
+  med.alone + religion + rad.yn + floor + any.hh.dis + hh.rooms.cat + hh.land + hh.animal + working.yn
+
+# ---- ~ 80/20 stratified split, not exact since PSUs don't overlap ----
+rural_split <- split_data(rural, "segment_rank", p = 0.8)
+rural_train <- rural_split$train
+rural_test  <- rural_split$test
+table(train = rural_train$segment_rank)
+table(test  = rural_test$segment_rank)
+
+# ---- Check level order + ranks (must be in vulnerability order) ----
+lv_rural <- levels(rural_train$segment_rank)          # NOT rural$segment_rank
+tibble(level = lv_rural, rank = rank_of(lv_rural))     # expect R2=2, R3.1=3, R3.2=3, R4.1=4, R4.2=4
+
+# ---- Fixed ordinal penalty (a stated assumption, not tuned) ----
+pen_power  <- 1      # cost grows linearly with rank distance
+pen_within <- 0.5    # R3.1 <-> R3.2 and R4.1 <-> R4.2 cost half a one-rank miss
+make_loss(rep(1, length(lv_rural)), lv_rural, power = pen_power, within = pen_within)  # eyeball it; rows sum to 1
+
+# ---- Grid of class weights (one weight per level, in level order) ----
+weight_grid_rural <- expand_grid(
+  w1 = seq(0.25, 2, by = 0.25),   # R2
+  w2 = seq(0.25, 2, by = 0.25),   # R3.1
+  w3 = 1,                         # R3.2 (reference)
+  w4 = seq(0.25, 2, by = 0.25),   # R4.1
+  w5 = seq(0.25, 2, by = 0.25)    # R4.2
+)
+stopifnot(ncol(weight_grid_rural) == length(lv_rural))
+nrow(weight_grid_rural)
+
+# ---- Search on the TRAINING set only ----
+results_rural <- run_grid(weight_grid_rural, fml_rural, rural_train,
+                          power = pen_power, within = pen_within)
+
+
+# Baseline for reference: equal weights (no class weighting, ordinal pattern only)
+results_rural %>%
+  filter(weights == paste(rep(1, length(lv_rural)), collapse = "/")) %>%
+  slice_max(min_sens, n = 1, with_ties = FALSE) %>%
+  select(weights, n_leaves, min_sens, mean_bal_acc, rank_acc, off_2plus, rank_mae) %>%
+  print(width = Inf)
+
+best_rural <- results_rural %>%
+  filter(min_sens >= 0.758) %>%
+  arrange(desc(rank_acc))
+best_rural %>% print(n = 30, width = Inf)
+
+# ---- Refit the chosen model on TRAIN ----
+pick_rural <- best_rural[80, ]   # choose the row after reviewing the table
+stopifnot(nrow(pick_rural) == 1, !is.na(pick_rural$cp))   # fails if no row passed the filter
+pick_rural %>% select(weights, within, power, normalize, cp, n_leaves) %>% print()
+tree_rural_final <- fit_final(pick_rural, fml_rural, rural_train)
+
+# ---- Performance: training vs held-out test ----
+df_compare_rural <- compare_train_test(tree_rural_final, fml_rural, rural_train, rural_test) %>%
+  print(width = Inf)
+
+# Full confusion matrices
+confusionMatrix(predict(tree_rural_final, newdata = rural_train, type = "class"),
+                rural_train$segment_rank)
+confusionMatrix(predict(tree_rural_final, newdata = rural_test,  type = "class"),
+                rural_test$segment_rank)
+
+prp(tree_rural_final, type = 5, varlen = 0, cex = .5)
+
+saveRDS(tree_rural_final, "national_rural_tree_train_test_weighted_ordinal_norm.rds")
+write.csv(df_compare_rural, "national_rural_tree_train_test_weighted_ordinal_norm_performance.csv", row.names = FALSE)
+
+
+# ---- Compare all rural models on the same split and metrics (TEST rows) ----
+
+# sensivity analysis to merge ranked segments
+merge_r <- function(x) {
+  x <- as.character(x)
+  x[x %in% c("R3.1-NN", "R3.2-NN")] <- "R3.ALL-NN"
+  x[x %in% c("R4.1-NN", "R4.2-NN")] <- "R4.ALL-NN"
+  factor(x)
+}
+
+pred <- predict(tree_rural_final, newdata = rural_test, type = "class")
+
+ref  <- merge_r(rural_test$segment_rank)
+pred <- factor(merge_r(pred), levels = levels(ref))
+
+confusionMatrix(pred, ref)
+
+```
+
+### 1.2 CART models - Model Trained on Full Dataset
+
+#### 1.2.1 National Urban
+```{r}
+# Same weighted + ordinal-penalty approach as 2.1.2, but tuned and fit on ALL urban data
+# (no train/test split). Uses the functions defined in 2.1.1 (run that chunk first).
+
+# --- predictors (same as 2.1.2)
+fml_urban_all <- segment_rank ~ hh.toilet.flush + med.dist + tv.yn + muslim + roof + has.mobile +
+  hh.noimp.housing + ed.sec.higher + hh.noimp.wall + marr.cohab +
+  hh.clean.fuel + med.cost + med.permis + med.alone +
+  religion + rad.yn + floor + any.hh.dis + hh.rooms.cat +
+  hh.land + hh.animal + working.yn
+
+# ---- Prepare full data (same prep as split_data(), without the split) ----
+urban_all <- urban %>% mutate(across(where(is.character), factor))
+urban_all$segment_rank <- order_segments(urban_all$segment_rank)   # rank order, not alphabetical
+table(all = urban_all$segment_rank)
+
+# ---- Check level order + ranks (must be in vulnerability order) ----
+lv_urban_all <- levels(urban_all$segment_rank)
+tibble(level = lv_urban_all, rank = rank_of(lv_urban_all))
+
+# ---- Fixed ordinal penalty (a stated assumption, not tuned) ----
+pen_power  <- 1      # cost grows linearly with rank distance
+pen_within <- 0.5    # U3.1 <-> U3.2 costs half a one-rank miss
+make_loss(rep(1, length(lv_urban_all)), lv_urban_all, power = pen_power, within = pen_within)  # eyeball it; rows sum to 1
+
+# ---- Grid of class weights (one weight per level, in level order) ----
+weight_grid_urban_all <- expand_grid(
+  w1 = seq(0.25, 3, by = 0.25),   # U1
+  w2 = seq(0.25, 3, by = 0.25),   # U2
+  w3 = 1,                         # U3.1 (reference)
+  w4 = seq(0.25, 3, by = 0.25)    # U3.2
+)
+stopifnot(ncol(weight_grid_urban_all) == length(lv_urban_all))
+nrow(weight_grid_urban_all)
+
+# ---- Search on ALL data ----
+results_urban_all <- run_grid(weight_grid_urban_all, fml_urban_all, urban_all,
+                              power = pen_power, within = pen_within)
+
+# Baseline for reference: equal weights (no class weighting, ordinal pattern only)
+results_urban_all %>%
+  filter(weights == paste(rep(1, length(lv_urban_all)), collapse = "/")) %>%
+  slice_max(min_sens, n = 1, with_ties = FALSE) %>%
+  select(weights, n_leaves, min_sens, mean_bal_acc, rank_acc, off_2plus, rank_mae) %>%
+  print(width = Inf)
+
+best_urban_all <- results_urban_all %>%
+  filter(min_sens >= 0.8) %>%
+  arrange(desc(rank_acc))
+best_urban_all %>% print(n = 10, width = Inf)
+
+# ---- Refit the chosen model on ALL data ----
+pick_urban_all <- best_urban_all[1, ]   # choose the row after reviewing the table
+stopifnot(nrow(pick_urban_all) == 1, !is.na(pick_urban_all$cp))   # fails if no row passed the filter
+pick_urban_all %>% select(weights, within, power, normalize, cp, n_leaves) %>% print()
+tree_urban_all <- fit_final(pick_urban_all, fml_urban_all, urban_all)
+
+# ---- Performance on all data (in-sample) ----
+df_perf_urban_all <- class_metrics(predict(tree_urban_all, newdata = urban_all, type = "class"),
+                                   urban_all$segment_rank) %>%
+  mutate(set = "all", n = nrow(urban_all)) %>%
+  relocate(set, n) %>%
+  print(width = Inf)
+
+confusionMatrix(predict(tree_urban_all, newdata = urban_all, type = "class"),
+                urban_all$segment_rank)
+
+prp(tree_urban_all, type = 5, varlen = 0, cex = .5)
+
+saveRDS(tree_urban_all, "national_urban_tree_all_data_weighted_ordinal_norm.rds")
+write.csv(df_perf_urban_all, "national_urban_tree_all_data_weighted_ordinal_norm_performance.csv", row.names = FALSE)
+
+
+```
+
+#### 1.2.2 National Rural
+
+```{r}
+# Same weighted + ordinal-penalty approach as 2.1.3, but tuned and fit on ALL rural data
+# (no train/test split). Uses the functions defined in 2.1.1 (run that chunk first).
+
+# --- predictors (same as 2.1.3)
+fml_rural_all <- segment_rank ~ hh.toilet.flush + med.dist + tv.yn + muslim + roof + has.mobile +
+  hh.noimp.housing + ed.level + hh.noimp.wall + marr.cohab + hh.clean.fuel + med.cost + med.permis +
+  med.alone + religion + rad.yn + floor + any.hh.dis + hh.rooms.cat + hh.land + hh.animal + working.yn
+
+# ---- Prepare full data (same prep as split_data(), without the split) ----
+rural_all <- rural %>% mutate(across(where(is.character), factor))
+rural_all$segment_rank <- order_segments(rural_all$segment_rank)   # rank order, not alphabetical
+table(all = rural_all$segment_rank)
+
+# ---- Check level order + ranks (must be in vulnerability order) ----
+lv_rural_all <- levels(rural_all$segment_rank)
+tibble(level = lv_rural_all, rank = rank_of(lv_rural_all))     # expect R2=2, R3.1=3, R3.2=3, R4.1=4, R4.2=4
+
+# ---- Fixed ordinal penalty (a stated assumption, not tuned) ----
+pen_power  <- 1      # cost grows linearly with rank distance
+pen_within <- 0.5    # R3.1 <-> R3.2 and R4.1 <-> R4.2 cost half a one-rank miss
+make_loss(rep(1, length(lv_rural_all)), lv_rural_all, power = pen_power, within = pen_within)  # eyeball it; rows sum to 1
+
+# ---- Grid of class weights (one weight per level, in level order) ----
+weight_grid_rural_all <- expand_grid(
+  w1 = seq(0.25, 2, by = 0.25),   # R2
+  w2 = seq(0.25, 2, by = 0.25),   # R3.1
+  w3 = 1,                         # R3.2 (reference)
+  w4 = seq(0.25, 2, by = 0.25),   # R4.1
+  w5 = seq(0.25, 2, by = 0.25)    # R4.2
+)
+stopifnot(ncol(weight_grid_rural_all) == length(lv_rural_all))
+nrow(weight_grid_rural_all)
+
+# ---- Search on ALL data ----
+results_rural_all <- run_grid(weight_grid_rural_all, fml_rural_all, rural_all,
+                              power = pen_power, within = pen_within)
+
+# Baseline for reference: equal weights (no class weighting, ordinal pattern only)
+results_rural_all %>%
+  filter(weights == paste(rep(1, length(lv_rural_all)), collapse = "/")) %>%
+  slice_max(min_sens, n = 1, with_ties = FALSE) %>%
+  select(weights, n_leaves, min_sens, mean_bal_acc, rank_acc, off_2plus, rank_mae) %>%
+  print(width = Inf)
+
+best_rural_all <- results_rural_all %>%
+  filter(min_sens >= 0.77) %>%
+  arrange(desc(rank_acc))
+best_rural_all %>% print(n = 30, width = Inf)
+
+# ---- Refit the chosen model on ALL data ----
+pick_rural_all <- best_rural_all[1, ]   # choose the row after reviewing the table
+stopifnot(nrow(pick_rural_all) == 1, !is.na(pick_rural_all$cp))   # fails if no row passed the filter
+pick_rural_all %>% select(weights, within, power, normalize, cp, n_leaves) %>% print()
+tree_rural_all <- fit_final(pick_rural_all, fml_rural_all, rural_all)
+
+# ---- Performance on all data (in-sample) ----
+df_perf_rural_all <- class_metrics(predict(tree_rural_all, newdata = rural_all, type = "class"),
+                                   rural_all$segment_rank) %>%
+  mutate(set = "all", n = nrow(rural_all)) %>%
+  relocate(set, n) %>%
+  print(width = Inf)
+
+confusionMatrix(predict(tree_rural_all, newdata = rural_all, type = "class"),
+                rural_all$segment_rank)
+
+prp(tree_rural_all, type = 5, varlen = 0, cex = .5,roundint=FALSE)
+
+saveRDS(tree_rural_all, "national_rural_tree_all_data_weighted_ordinal_norm.rds")
+write.csv(df_perf_rural_all, "national_rural_tree_all_data_weighted_ordinal_norm_performance.csv", row.names = FALSE)
+
+
+
+```
